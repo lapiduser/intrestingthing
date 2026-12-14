@@ -92,6 +92,11 @@ class Store:
             CREATE INDEX IF NOT EXISTS customer_orders ON orders(customer, id);
             CREATE INDEX IF NOT EXISTS manager_orders ON orders(manager, id);
             CREATE INDEX IF NOT EXISTS referral_orders ON orders(ref_id, status);
+            CREATE TABLE IF NOT EXISTS order_declines (
+                order_id INTEGER NOT NULL REFERENCES orders(id),
+                manager INTEGER NOT NULL REFERENCES users(id),
+                PRIMARY KEY(order_id, manager)
+            );
             CREATE TABLE IF NOT EXISTS notices (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat INTEGER NOT NULL,
@@ -116,6 +121,10 @@ class Store:
                     self.db.execute("INSERT INTO services(title, description, priority) VALUES (?,?,1)",
                                     (title, description))
                 self.db.execute("PRAGMA user_version = 2")
+            if version < 3:
+                self.db.execute("ALTER TABLE users ADD COLUMN panel_id INTEGER")
+                self.db.execute("ALTER TABLE users ADD COLUMN preview_ids TEXT")
+                self.db.execute("PRAGMA user_version = 3")
 
     def one(self, sql, *args):
         return self.db.execute(sql, args).fetchone()
@@ -147,15 +156,36 @@ class Store:
     def set_state(self, user_id, mode=None, **data):
         self.write("UPDATE users SET state=? WHERE id=?", json.dumps({"mode": mode, **data}) if mode else None, user_id)
 
+    def active_order(self, manager):
+        state = self.state(manager)
+        return self.one("""
+            SELECT * FROM orders WHERE manager=? AND status IN ('active','review')
+            ORDER BY (id=?) DESC,id LIMIT 1
+        """, manager, state.get("order"))
+
+    def declined(self, order_id, manager):
+        return self.one("SELECT 1 FROM order_declines WHERE order_id=? AND manager=?", order_id, manager)
+
+    def available_orders(self, manager, limit, offset):
+        return self.all("""
+            SELECT id,kind FROM orders WHERE status='new' AND customer<>?
+            AND NOT EXISTS(SELECT 1 FROM order_declines WHERE order_id=orders.id AND manager=?)
+            ORDER BY id LIMIT ? OFFSET ?
+        """, manager, manager, limit, offset)
+
     def notice(self, user_id, text, buttons=None):
         self.db.execute("INSERT INTO notices(chat,text,buttons) VALUES(?,?,?)",
                         (user_id, text, json.dumps(buttons) if buttons else None))
 
-    def queue_order(self, order_id, kind, customer):
-        staff = {row["id"] for row in self.all("SELECT id FROM users WHERE role='manager'")}
-        for user_id in (staff | {self.owner}) - {customer}:
-            self.notice(user_id, f"Новая заявка №{order_id} · {kind}",
-                        [[("Открыть заявку", f"view:{order_id}"), ("Взять заказ", f"take:{order_id}")]])
+    def queue_order(self, order_id, kind, customer, returned=False):
+        staff = self.all("""
+            SELECT id FROM users WHERE (id=? OR role='manager') AND id<>?
+            AND NOT EXISTS(SELECT 1 FROM order_declines WHERE order_id=? AND manager=users.id)
+            AND NOT EXISTS(SELECT 1 FROM orders WHERE manager=users.id AND status IN ('active','review'))
+        """, self.owner, customer, order_id)
+        label = "Заявка снова в очереди" if returned else "Новая заявка"
+        for row in staff:
+            self.notice(row["id"], f"{label} · №{order_id} · {kind}", [[("Открыть", f"view:{order_id}")]])
 
     def create_order(self, user_id, draft):
         with self.db:
@@ -178,13 +208,38 @@ class Store:
                 UPDATE orders SET manager=?,status='active'
                 WHERE id=? AND status='new' AND customer<>?
                 AND (?=? OR EXISTS(SELECT 1 FROM users WHERE id=? AND role='manager'))
-            """, (user_id, order_id, user_id, user_id, self.owner, user_id))
+                AND NOT EXISTS(SELECT 1 FROM orders WHERE manager=? AND status IN ('active','review'))
+                AND NOT EXISTS(SELECT 1 FROM order_declines WHERE order_id=? AND manager=?)
+            """, (user_id, order_id, user_id, user_id, self.owner, user_id, user_id, order_id, user_id))
             if cursor.rowcount == 0:
                 return False
             order = self.order(order_id)
             self.notice(order["customer"], f"Исполнитель взял заказ №{order_id}. Откройте чат, чтобы согласовать условия и оплату.",
                         [[("Открыть чат", f"chat:{order_id}")]])
             return True
+
+    def requeue(self, order, remember_decline):
+        order_id, manager, customer = order["id"], order["manager"], order["customer"]
+        cursor = self.db.execute("""
+            UPDATE orders SET manager=NULL,status='new',amount=NULL,review_key=NULL
+            WHERE id=? AND manager=? AND status IN ('active','review')
+        """, (order_id, manager))
+        if cursor.rowcount == 0:
+            return False
+        if remember_decline:
+            self.db.execute("INSERT OR IGNORE INTO order_declines(order_id,manager) VALUES (?,?)", (order_id, manager))
+        for user_id in (manager, customer):
+            if self.state(user_id).get("order") == order_id:
+                self.db.execute("UPDATE users SET state=NULL WHERE id=?", (user_id,))
+        self.notice(customer, f"Заказ №{order_id} вернулся в очередь. Сообщим, когда его возьмёт другой исполнитель.")
+        self.queue_order(order_id, order["kind"], customer, returned=True)
+        return True
+
+    def decline(self, order_id, manager):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            order = self.order(order_id)
+            return bool(order and order["manager"] == manager and self.requeue(order, remember_decline=True))
 
     def submit(self, order_id, manager, amount):
         key = secrets.token_hex(5)
@@ -220,7 +275,10 @@ class Store:
                 return False
             order = self.order(order_id)
             if confirm:
-                self.notice(order["manager"], f"Клиент подтвердил выполнение заказа №{order_id}.")
+                if self.state(order["manager"]).get("order") == order_id:
+                    self.db.execute("UPDATE users SET state=NULL WHERE id=?", (order["manager"],))
+                self.notice(order["manager"], f"Заказ №{order_id} завершён.",
+                            [[("В очередь", "queue")]])
                 if order["ref_id"] is not None:
                     ref = self.one("SELECT * FROM referrals WHERE id=?", order["ref_id"])
                     self.notice(self.owner, f"Подтверждён реферальный заказ №{order_id}\n"
@@ -247,11 +305,7 @@ class Store:
             else:
                 orders = self.all("SELECT * FROM orders WHERE manager=? AND status IN ('active','review')", user_id)
                 for order in orders:
-                    self.db.execute("""
-                        UPDATE orders SET manager=NULL,status='new',amount=NULL,review_key=NULL WHERE id=?
-                    """, (order["id"],))
-                    self.notice(order["customer"], f"По заказу №{order['id']} подбираем нового исполнителя.")
-                    self.queue_order(order["id"], order["kind"], order["customer"])
+                    self.requeue(order, remember_decline=False)
                 self.notice(user_id, "Доступ менеджера Lo Study отозван.")
             return True
 

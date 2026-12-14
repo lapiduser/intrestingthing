@@ -34,22 +34,24 @@ def pack(message):
 async def send_payload(bot, chat, payload, heading=""):
     kind, body = payload["kind"], payload["body"]
     text = f"{heading}\n{body}".strip() if heading else body
+    messages = []
     if kind == "text":
         if heading and len(text.encode("utf-16-le")) // 2 > 4096:
-            await bot.send_message(chat, heading, link_preview_options=NO_PREVIEW)
+            messages.append(await bot.send_message(chat, heading, link_preview_options=NO_PREVIEW))
             text = body
-        await bot.send_message(chat, text, link_preview_options=NO_PREVIEW)
-        return
-    send = getattr(bot, f"send_{kind}")
-    if kind in {"video_note", "sticker"}:
-        if heading:
-            await bot.send_message(chat, heading)
-        await send(chat, payload["file"])
-    elif len(text.encode("utf-16-le")) // 2 <= 1024:
-        await send(chat, payload["file"], caption=text or None)
+        messages.append(await bot.send_message(chat, text, link_preview_options=NO_PREVIEW))
     else:
-        await bot.send_message(chat, heading)
-        await send(chat, payload["file"], caption=body or None)
+        send = getattr(bot, f"send_{kind}")
+        if kind in {"video_note", "sticker"}:
+            if heading:
+                messages.append(await bot.send_message(chat, heading))
+            messages.append(await send(chat, payload["file"]))
+        else:
+            if heading and len(text.encode("utf-16-le")) // 2 > 1024:
+                messages.append(await bot.send_message(chat, heading))
+                text = body
+            messages.append(await send(chat, payload["file"], caption=text or None))
+    return [message.message_id for message in messages]
 
 
 async def deliver_notices(bot, store):

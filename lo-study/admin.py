@@ -141,10 +141,10 @@ class Admin:
             self.store.write("DELETE FROM examples WHERE id=?", item)
             await self.list_items(session, "a_examples", 0)
         else:
-            await session.payload(json.loads(example["media"]), example["title"])
-            await session.say("Редактирование примера",
+            await session.say(example["title"],
                               [[("Переименовать", f"a_ex_title:{item}"), ("Заменить вложение", f"a_ex_media:{item}")],
-                               [("Удалить", f"a_ex_delete:{item}")]] + back)
+                               [("Удалить", f"a_ex_delete:{item}")]] + back,
+                              preview=(json.loads(example["media"]), ""))
 
     async def service(self, session, action, item):
         back = [[("‹ Каталог", "a_services")]]
