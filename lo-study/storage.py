@@ -4,7 +4,7 @@ import secrets
 import sqlite3
 from pathlib import Path
 
-from content import SERVICES
+from content import INDIVIDUAL_PROJECTS, SERVICES
 
 
 STATUS = {
@@ -101,10 +101,21 @@ class Store:
                 next_at INTEGER NOT NULL DEFAULT 0
             );
         """)
-        if self.one("PRAGMA user_version")[0] == 0:
-            with self.db:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            version = self.one("PRAGMA user_version")[0]
+            if version == 0:
                 self.db.executemany("INSERT INTO services(title, description) VALUES (?,?)", SERVICES)
-                self.db.execute("PRAGMA user_version = 1")
+            if version < 2:
+                self.db.execute("ALTER TABLE services ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+                title, description = INDIVIDUAL_PROJECTS
+                existing = self.one("SELECT id FROM services WHERE title=? ORDER BY id LIMIT 1", title)
+                if existing:
+                    self.db.execute("UPDATE services SET priority=1 WHERE id=?", (existing["id"],))
+                else:
+                    self.db.execute("INSERT INTO services(title, description, priority) VALUES (?,?,1)",
+                                    (title, description))
+                self.db.execute("PRAGMA user_version = 2")
 
     def one(self, sql, *args):
         return self.db.execute(sql, args).fetchone()

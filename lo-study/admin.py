@@ -76,7 +76,7 @@ class Admin:
                        ("Создать ссылку", "a_ref_new"), "a_ref"),
             "a_examples": ("SELECT id,title FROM examples ORDER BY id DESC", "Примеры работ",
                            ("Добавить пример", "a_ex_new"), "a_example"),
-            "a_services": ("SELECT id,title FROM services ORDER BY id", "Каталог услуг",
+            "a_services": ("SELECT id,title FROM services ORDER BY priority DESC,id", "Каталог услуг",
                            ("Добавить услугу", "a_sv_new"), "a_service"),
         }[action]
         items = self.store.all(sql + " LIMIT ? OFFSET ?", PAGE_SIZE + 1, page * PAGE_SIZE)

@@ -193,7 +193,8 @@ class LoStudy:
         await session.say("Админка Lo Study" if session.role == "owner" else "Кабинет менеджера Lo Study", rows)
 
     async def catalog(self, session, page):
-        services = self.store.all("SELECT * FROM services ORDER BY id LIMIT ? OFFSET ?", PAGE_SIZE + 1, page * PAGE_SIZE)
+        services = self.store.all("SELECT id,title FROM services ORDER BY priority DESC,id LIMIT ? OFFSET ?",
+                                  PAGE_SIZE + 1, page * PAGE_SIZE)
         rows = [[(row["title"], f"service:{row['id']}")] for row in services[:PAGE_SIZE]]
         await session.say("Выберите услугу, чтобы посмотреть описание." if services else "На этой странице пока нет услуг.",
                           rows + page_buttons("cat", page, len(services)) + APPLY)
